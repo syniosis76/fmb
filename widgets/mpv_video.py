@@ -1,3 +1,6 @@
+import threading
+import time
+
 from kivy.clock import Clock
 from kivy.graphics import Color, Rectangle
 from kivy.graphics.fbo import Fbo
@@ -8,11 +11,42 @@ from kivy.properties import (BooleanProperty, NumericProperty, OptionProperty,
                              StringProperty)
 from kivy.uix.widget import Widget
 
+from utilities import eventlog
 from utilities import libmpv_loader
 
 libmpv_loader.load_libmpv()
 
 import mpv  # pylint: disable=wrong-import-position,import-error
+
+_pending_terminations = []
+_termination_lock = threading.Lock()
+
+
+def _terminate_async(player):
+    """Terminate a libmpv instance off the UI thread (can block ~250ms)."""
+
+    def run():
+        try:
+            player.terminate()
+            eventlog.event('mpv_terminate_done')
+        except Exception:  # pylint: disable=broad-exception-caught
+            Logger.exception('MpvVideo: error terminating player')
+        finally:
+            with _termination_lock:
+                if thread in _pending_terminations:
+                    _pending_terminations.remove(thread)
+
+    thread = threading.Thread(target=run, name='MpvTerminate', daemon=True)
+    with _termination_lock:
+        _pending_terminations.append(thread)
+    thread.start()
+
+
+def wait_for_terminations(timeout=10.0):
+    """Wait for background mpv terminations (used when the app is closing)."""
+    deadline = time.time() + timeout
+    for thread in list(_pending_terminations):
+        thread.join(max(0.0, deadline - time.time()))
 
 
 class MpvVideo(Widget):
@@ -100,6 +134,7 @@ class MpvVideo(Widget):
             return
 
         Logger.info(f'MpvVideo: load {path}')
+        eventlog.event('mpv_load', path=path)
 
         self.loaded = False
         self._ended = False
@@ -112,6 +147,7 @@ class MpvVideo(Widget):
             Logger.exception('MpvVideo: error loading file')
 
     def unload(self):
+        eventlog.event('mpv_unload')
         if self._mpv is not None:
             try:
                 self._mpv.command('stop')
@@ -139,6 +175,7 @@ class MpvVideo(Widget):
     # ------------------------------------------------------------ mpv events
 
     def _on_file_loaded(self, _event):
+        eventlog.event('mpv_file_loaded')
         Clock.schedule_once(self._apply_loaded, 0)
 
     def _apply_loaded(self, _dt):
@@ -182,6 +219,7 @@ class MpvVideo(Widget):
             Clock.schedule_once(lambda dt: self._on_reached_end(), 0)
 
     def _on_reached_end(self):
+        eventlog.event('mpv_eof')
         self._ended = True
         self._set_state_from_mpv('stop')
 
@@ -202,6 +240,7 @@ class MpvVideo(Widget):
         if not self._initialised or self._mpv is None or self._suppress_state_command:
             return
 
+        eventlog.event('mpv_state', value=value)
         try:
             if value == 'play':
                 if self._ended:
@@ -246,13 +285,17 @@ class MpvVideo(Widget):
         if self.width < 2 or self.height < 2:
             return
 
-        if not self._ensure_fbo():
-            return
+        try:
+            if not self._ensure_fbo():
+                return
 
-        if not self._render_ctx.update():
-            return
+            if not self._render_ctx.update():
+                return
 
-        self._render_frame()
+            self._render_frame()
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            Logger.exception('MpvVideo: redraw failed')
+            eventlog.event('mpv_redraw_error', error=repr(error))
 
     def _ensure_fbo(self):
         width = int(round(self.width * Metrics.density))
@@ -264,9 +307,11 @@ class MpvVideo(Widget):
         if self._fbo is None:
             self._fbo = Fbo(size=(width, height), clear_color=(0, 0, 0, 1))
             self._rectangle.texture = self._fbo.texture
+            eventlog.event('mpv_fbo_create', width=width, height=height)
         elif self._fbo.size != (width, height):
             self._fbo.size = (width, height)
             self._rectangle.texture = self._fbo.texture
+            eventlog.event('mpv_fbo_resize', width=width, height=height)
 
         return True
 
@@ -306,12 +351,14 @@ class MpvVideo(Widget):
 
     def on_parent(self, widget, parent):
         if getattr(self, '_initialised', False) and parent is None:
+            eventlog.event('mpv_parent_none')
             self.close()
 
     def close(self):
         if self._closed:
             return
         self._closed = True
+        eventlog.event('mpv_close_start')
 
         if self._render_ctx is not None:
             try:
@@ -321,9 +368,13 @@ class MpvVideo(Widget):
                 Logger.exception('MpvVideo: error freeing render context')
             self._render_ctx = None
 
-        if self._mpv is not None:
-            try:
-                self._mpv.terminate()
-            except Exception:  # pylint: disable=broad-exception-caught
-                Logger.exception('MpvVideo: error terminating player')
-            self._mpv = None
+        player = self._mpv
+        self._mpv = None
+        if player is not None:
+            # terminate() blocks while the decoder/VO tear down and the event
+            # thread is joined, which would stall the UI (and can look like a
+            # freeze). Do it on a background thread instead.
+            eventlog.event('mpv_terminate_queued')
+            _terminate_async(player)
+
+        eventlog.event('mpv_close_done')

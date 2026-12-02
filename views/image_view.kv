@@ -28,6 +28,24 @@
 			size: button_size * 13, button_size
 			text_size: self.size
 			bold: True
+	Label:
+		id: saving_label
+		text: 'Saving ...'
+		pos: root.width / 2 - button_size * 4, root.height - button_size - 4
+		size_hint: None, None
+		size: button_size * 8, button_size
+		font_size: '16sp'
+		text_size: self.size
+		halign: 'center'
+		valign: 'middle'
+		opacity: 0
+		canvas.before:
+			Color:
+				rgba: 0, 0, 0, 0.75
+			RoundedRectangle:
+				pos: self.pos
+				size: self.size
+				radius: [button_size / 2]
 	FloatLayout:
 		id: overlay
 		cols: 2				

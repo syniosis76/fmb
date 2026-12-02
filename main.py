@@ -19,12 +19,16 @@ from models.data import Data
 
 from utilities import mpv_thumbnail
 from utilities import window_chrome
+from utilities import eventlog
 
 from views.thumbnail_view import thumbnail_view
 from views.image_view import image_view
 from views.image_editor import image_editor
 
+from widgets.mpv_video import wait_for_terminations
+
 from kivy.logger import Logger, LOG_LEVELS
+from kivy.clock import Clock
 
 import sys
 
@@ -34,11 +38,15 @@ for argument in sys.argv:
         argument_value = argument[6:]
         Logger.setLevel(LOG_LEVELS[argument_value]) # trace, debug, info, warning, error, critical
 
+# Capture uncaught exceptions (main thread and worker threads) in the event log.
+eventlog.install_excepthooks()
+
 class fmb_app(App):
     def __init__(self, **kwargs):
         super(fmb_app, self).__init__(**kwargs)
 
         self.closing = False
+        self._stopped = False
         self.thumbnail_view: thumbnail_view
         self.image_view: image_view
         self.image_editor: image_editor
@@ -74,14 +82,28 @@ class fmb_app(App):
         return self.screenManager        
 
     def on_start(self):
+        eventlog.event('app_start', pid=os.getpid(), kivy=kivy.__version__)
+        eventlog.start_watchdog(stall_seconds=5.0)
+        Clock.schedule_interval(self.heartbeat, 2.0)
         self.restore_window_position()
         # Match the window title bar to the left folder panel (Windows 11 only).
         window_chrome.set_title_bar_colour(0x252526, 0xFFFFFF)
 
+    def heartbeat(self, _dt):
+        eventlog.heartbeat()
+
     def on_stop(self):
+        if self._stopped:
+            return
+        self._stopped = True
+
+        eventlog.event('app_stop')
         self.closing = True
         self.image_view.close()
+        wait_for_terminations()
         mpv_thumbnail.shutdown()
+        eventlog.event('app_stopped')
+        eventlog.shutdown()
 
     def on_maximize(self, *largs):
         self.maximized = True
@@ -93,6 +115,7 @@ class fmb_app(App):
         self.maximized = False
 
     def window_request_close(self, win):                
+        eventlog.event('window_request_close')
         self.store_window_position()    
         return False
     

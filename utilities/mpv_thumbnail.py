@@ -3,6 +3,7 @@ import time
 
 from kivy.logger import Logger
 
+from utilities import eventlog
 from utilities import libmpv_loader
 
 libmpv_loader.load_libmpv()
@@ -20,13 +21,13 @@ _player = None
 def _get_player():
     global _player
     if _player is None:
+        eventlog.event('thumbnail_player_create')
         _player = mpv.MPV(
             vo='null',
             ao='null',
             audio='no',
             terminal=False,
             osc=False,
-            keep_open='yes',
             hwdec='no',
         )
     return _player
@@ -49,9 +50,13 @@ def grab_frame(source_file, position_seconds=None):
     clips). Uses a single shared libmpv instance for all thumbnails.
     """
     with _lock:
+        eventlog.event('thumbnail_grab_start', path=source_file)
         try:
             player = _get_player()
             player.play(source_file)
+            # The shared player is left paused after each grab, so make sure
+            # playback actually starts before waiting for it.
+            player.pause = False
             player.wait_until_playing(timeout=15)
 
             if position_seconds is None:
@@ -65,11 +70,11 @@ def grab_frame(source_file, position_seconds=None):
             _wait_for_position(player, position_seconds)
 
             player.pause = True
-            try:
-                return player.screenshot_raw()
-            finally:
-                player.pause = False
-        except Exception:  # pylint: disable=broad-exception-caught
+            image = player.screenshot_raw()
+            eventlog.event('thumbnail_grab_done', path=source_file)
+            return image
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            eventlog.event('thumbnail_grab_fail', path=source_file, error=repr(error))
             Logger.exception(f'mpv_thumbnail: failed to grab frame from {source_file}')
             return None
 

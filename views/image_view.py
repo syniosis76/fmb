@@ -20,6 +20,7 @@ from models.data import Data
 from widgets.mpv_video import MpvVideo
 from utilities import exifhandler
 from utilities import ffmpeg_tools
+from utilities import eventlog
 
 Builder.load_file('views/image_view.kv')
 
@@ -69,6 +70,12 @@ class image_view(Screen):
         self.toast_fade_out_animation = Animation(opacity=0, duration=toast_fade_out_duration)
         self.toast_fade_out_trigger = Clock.create_trigger(self.on_toast_fade_out_trigger, timeout=toast_fade_timout_duration, interval=False, release_ref=False)
 
+        # Slow flashing "Saving ..." indicator shown while a trim is running.
+        saving_flash_duration = 1.2
+        self.saving_animation = (Animation(opacity=1.0, duration=saving_flash_duration)
+                                 + Animation(opacity=0.2, duration=saving_flash_duration))
+        self.saving_animation.repeat = True
+
     # Reload the Image on resize to scale to fit.
     def on_window_resize(self, window, width, height):
         if self.current_video == None:
@@ -82,6 +89,7 @@ class image_view(Screen):
     def loadMedia(self):
         if self.app.thumbnail_view.currentFile:
             current_file = self.app.thumbnail_view.currentFile
+            eventlog.event('load_media', file=current_file.path, use_proxy=self.app.data.useProxy)
 
             parts = os.path.splitext(current_file.path)
             if len(parts) == 2:
@@ -105,6 +113,13 @@ class image_view(Screen):
         self.stop_current_video()
         self.clear_image_widget()
 
+        try:
+            self._add_image(path)
+        except Exception: # pylint: disable=broad-exception-caught
+            Logger.exception(f'showImage failed: {path}')
+            eventlog.event('show_image_error', path=path)
+
+    def _add_image(self, path):
         image_grid = self.ids.image_grid
 
         #startTime = time.process_time()
@@ -154,11 +169,13 @@ class image_view(Screen):
     def show_video(self, path, restart=False):
 
         Logger.info(f'show_video {path}')
-        self.stop_current_video()
+        reusing = not restart and self.current_video != None
+        eventlog.event('show_video', path=path, restart=restart, reusing=reusing)
 
-        if not restart and self.current_video != None:
+        if reusing:
             video = self.current_video
         else:
+            self.stop_current_video()
             self.clear_image_widget()
             image_grid = self.ids.image_grid
 
@@ -172,7 +189,13 @@ class image_view(Screen):
             self.current_video = video
 
         try:
-            video.source = path
+            # Reuse: switch the file in place with loadfile(replace) instead of
+            # stopping/unloading first. Fewer synchronous libmpv commands means
+            # fewer chances to race when swapping quickly between videos.
+            if video.source == path:
+                video.load(path)
+            else:
+                video.source = path
 
             self.set_video_trim_start(0)
 
@@ -184,23 +207,28 @@ class image_view(Screen):
             self.on_speed_change(video, video.speed)
         except Exception: # pylint: disable=broad-exception-caught
             Logger.exception('Error Playing Video')
+            eventlog.event('show_video_error', path=path)
 
     def clear_image_widget(self):
+        eventlog.event('clear_image_widget')
         image_grid = self.ids.image_grid
         image_grid.clear_widgets()
         self.current_video = None
 
     def stop_current_video(self):
         if self.current_video != None:
+            eventlog.event('stop_current_video')
             self.current_video.state = 'stop'
             self.current_video.unload()
 
     def clear_image(self):
+        eventlog.event('clear_image')
         self.current_video = None
         image_grid = self.ids.image_grid
         image_grid.clear_widgets()
 
     def go_back(self):
+        eventlog.event('go_back')
         if self.no_back:
             self.no_back = False
         else:
@@ -215,6 +243,7 @@ class image_view(Screen):
         return True
 
     def change_image(self, offset):
+        eventlog.event('change_image', offset=offset)
         if self.app.thumbnail_view.change_image(offset):
             self.loadMedia()
 
@@ -363,9 +392,11 @@ class image_view(Screen):
 
     def video_trim(self):
         if self.current_video and self.current_video.duration:
-            self.show_toast('Saving Trimmed Video')
             end_fraction = self.current_video.position / self.current_video.duration
             Logger.info(f'Trim video from {self.video_trim_start_fraction:.4f} to {end_fraction:.4f}')
+            eventlog.event('trim_start', start=self.video_trim_start_fraction, end=end_fraction,
+                           file=self.app.thumbnail_view.currentFile.path)
+            self.start_saving_indicator()
             self.video_extract_section(self.video_trim_start_fraction, end_fraction)
 
     def video_restart(self):
@@ -396,18 +427,40 @@ class image_view(Screen):
             suffixNumber = suffixNumber + 1
 
         Logger.info(f'Trim {source} from {start_fraction:.4f} to {end_fraction:.4f} -> {target}')
+        eventlog.event('trim_thread_start', source=source, target=target, proxy=proxy)
+
+        succeeded = True
 
         source_duration = ffmpeg_tools.duration(source)
-        ffmpeg_tools.trim(source, target, start_fraction * source_duration, end_fraction * source_duration)
+        if not ffmpeg_tools.trim(source, target, start_fraction * source_duration, end_fraction * source_duration):
+            succeeded = False
 
         if proxy:
             proxy_duration = ffmpeg_tools.duration(proxy)
             Logger.info(f'Trim proxy {proxy} from {start_fraction:.4f} to {end_fraction:.4f} -> {target_proxy}')
-            ffmpeg_tools.trim(proxy, target_proxy, start_fraction * proxy_duration, end_fraction * proxy_duration)
+            if not ffmpeg_tools.trim(proxy, target_proxy, start_fraction * proxy_duration, end_fraction * proxy_duration):
+                succeeded = False
 
-        Logger.info(f'Trim completed -> {target}')
+        if succeeded:
+            Logger.info(f'Trim completed -> {target}')
+            self.app.thumbnail_view.insert_thumbnail(target)
+        else:
+            Logger.error(f'Trim failed -> {target}')
 
-        self.app.thumbnail_view.insert_thumbnail(target)
+        eventlog.event('trim_thread_done', target=target, success=succeeded)
+        Clock.schedule_once(lambda dt: self.on_trim_finished(succeeded), 0)
+
+    def start_saving_indicator(self):
+        self.ids.saving_label.opacity = 0.2
+        self.saving_animation.start(self.ids.saving_label)
+
+    def stop_saving_indicator(self):
+        self.saving_animation.stop(self.ids.saving_label)
+        self.ids.saving_label.opacity = 0
+
+    def on_trim_finished(self, succeeded):
+        self.stop_saving_indicator()
+        self.show_toast('Trimmed Video Saved' if succeeded else 'Trim Failed')
 
     def on_position_change(self, instance, value):
         if self.current_video and self.current_video.duration:

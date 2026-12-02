@@ -24,6 +24,8 @@ from kivy.logger import Logger
 from models.folder import Folder
 from models.mediafile import MediaFile
 from utilities.thumbnail import Thumbnail
+from utilities.thumbnail import placeholder_core_image
+from utilities import eventlog
 from models.data import Data
 
 drag_controller = DraggableController()
@@ -184,6 +186,7 @@ class thumbnail_view(Screen):
         self.thread.start()
 
     def show_thumbnails_thread(self):
+        eventlog.event('thumbnails_thread_start', path=self.data.currentFolder)
         self.version = self.data.version
 
         added_files = []
@@ -222,9 +225,9 @@ class thumbnail_view(Screen):
                     added_files.append(mediaFile.name)
                     mediaFile.readModified()
                     thumbnail = Thumbnail(mediaFile)
-                    thumbnail.initialiseThumbnail()
+                    thumbnail_path = thumbnail.initialiseThumbnail()
                     mediaFile.thumbnailPath = thumbnail.thumbnailPath
-                    coreImage = CoreImage(thumbnail.thumbnailPath)
+                    coreImage = self.thumbnail_core_image(thumbnail_path)
                     self.add_thumbnail(thumbnailGrid, mediaFile, coreImage, None)
 
         # Load any new files from disk
@@ -241,17 +244,14 @@ class thumbnail_view(Screen):
             if not file.name in added_files:
                 added_files.append(file.name)
                 thumbnail = Thumbnail(file)
-                thumbnail.initialiseThumbnail()
+                thumbnail_path = thumbnail.initialiseThumbnail()
                 file.thumbnailPath = thumbnail.thumbnailPath
-                try:
-                    coreImage = CoreImage(thumbnail.thumbnailPath)
-                except:
-                    print(sys.exc_info()[0])
-                    coreImage = None    
+                coreImage = self.thumbnail_core_image(thumbnail_path)
                 self.add_thumbnail(thumbnailGrid, file, coreImage, None)
 
         self.version = self.data.version
 
+        eventlog.event('thumbnails_thread_end', added=len(added_files))
         self.trigger_save_layout()
 
         self.cancel_thread.clear()
@@ -301,14 +301,20 @@ class thumbnail_view(Screen):
         return mediaFile.name
 
     def insert_thumbnail(self, frame_path):
+        eventlog.event('insert_thumbnail', path=frame_path)
         thumbnailGrid = self.ids.thumbnailGrid
 
         file = MediaFile(frame_path)
         thumbnail = Thumbnail(file)
-        thumbnail.initialiseThumbnail()
+        thumbnail_path = thumbnail.initialiseThumbnail()
         file.thumbnailPath = thumbnail.thumbnailPath
-        coreImage = CoreImage(thumbnail.thumbnailPath)
+        coreImage = self.thumbnail_core_image(thumbnail_path)
         self.add_thumbnail(thumbnailGrid, file, coreImage, self.currentIndex)
+
+    def thumbnail_core_image(self, thumbnail_path):
+        if thumbnail_path:
+            return CoreImage(thumbnail_path)
+        return placeholder_core_image(self.data.thumbnailWidth, self.data.thumbnailHeight)
 
 
     def show_selected(self, object):
@@ -473,6 +479,7 @@ class thumbnail_view(Screen):
             threading.Thread(target=(lambda: self.delete_thread())).start()
 
     def delete_thread(self):
+        eventlog.event('delete_thread_start')
         currentIndex = self.currentIndex
         thumbnailGrid = self.ids.thumbnailGrid
         length = len(thumbnailGrid.children)
@@ -495,7 +502,8 @@ class thumbnail_view(Screen):
 
     def delete_file(self, file):
         Logger.info(f'Delete {file.thumbnailPath}')
-        os.remove(file.thumbnailPath)
+        if file.thumbnailPath and os.path.exists(file.thumbnailPath):
+            os.remove(file.thumbnailPath)
         if file.proxy_path:
             Logger.info(f'Delete {file.proxy_path}')
             send2trash(file.proxy_path)
@@ -519,8 +527,10 @@ class thumbnail_view(Screen):
             self.trigger_save_layout()        
     
     def delete_current_thread(self, file):        
+        eventlog.event('delete_current_thread_start', path=file.path)
         Logger.info(f'Delete {file.thumbnailPath}')
-        os.remove(file.thumbnailPath)
+        if file.thumbnailPath and os.path.exists(file.thumbnailPath):
+            os.remove(file.thumbnailPath)
         if file.proxy_path:
             Logger.info(f'Delete {file.proxy_path}')
             send2trash(file.proxy_path)
