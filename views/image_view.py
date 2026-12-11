@@ -70,12 +70,6 @@ class image_view(Screen):
         self.toast_fade_out_animation = Animation(opacity=0, duration=toast_fade_out_duration)
         self.toast_fade_out_trigger = Clock.create_trigger(self.on_toast_fade_out_trigger, timeout=toast_fade_timout_duration, interval=False, release_ref=False)
 
-        # Slow flashing "Saving ..." indicator shown while a trim is running.
-        saving_flash_duration = 1.2
-        self.saving_animation = (Animation(opacity=1.0, duration=saving_flash_duration)
-                                 + Animation(opacity=0.2, duration=saving_flash_duration))
-        self.saving_animation.repeat = True
-
     # Reload the Image on resize to scale to fit.
     def on_window_resize(self, window, width, height):
         if self.current_video == None:
@@ -352,6 +346,13 @@ class image_view(Screen):
                 video.frame_step()
                 self.seeked_frames += 1
 
+    def videoPrevFrame(self):
+        if self.current_video:
+            video = self.current_video
+            if video.state == 'pause':
+                video.frame_back_step()
+                self.seeked_frames += 1
+
     def video_extract_frame(self):
         if self.current_video:
             video = self.current_video
@@ -434,14 +435,18 @@ class image_view(Screen):
 
         succeeded = True
 
+        file_count = 2 if proxy else 1
+
         source_duration = ffmpeg_tools.duration(source)
-        if not ffmpeg_tools.trim(source, target, start_fraction * source_duration, end_fraction * source_duration):
+        if not ffmpeg_tools.trim(source, target, start_fraction * source_duration, end_fraction * source_duration,
+                                 progress=lambda fraction: self._trim_progress(0, file_count, fraction)):
             succeeded = False
 
         if proxy:
             proxy_duration = ffmpeg_tools.duration(proxy)
             Logger.info(f'Trim proxy {proxy} from {start_fraction:.4f} to {end_fraction:.4f} -> {target_proxy}')
-            if not ffmpeg_tools.trim(proxy, target_proxy, start_fraction * proxy_duration, end_fraction * proxy_duration):
+            if not ffmpeg_tools.trim(proxy, target_proxy, start_fraction * proxy_duration, end_fraction * proxy_duration,
+                                     progress=lambda fraction: self._trim_progress(1, file_count, fraction)):
                 succeeded = False
 
         if succeeded:
@@ -453,12 +458,18 @@ class image_view(Screen):
         eventlog.event('trim_thread_done', target=target, success=succeeded)
         Clock.schedule_once(lambda dt: self.on_trim_finished(succeeded), 0)
 
-    def start_saving_indicator(self):
-        self.ids.saving_label.opacity = 0.2
-        self.saving_animation.start(self.ids.saving_label)
+    def start_saving_indicator(self, text='Saving ...'):
+        self.ids.saving_label.text = text
+        self.ids.saving_label.opacity = 1.0
+
+    def _set_saving_text(self, text):
+        self.ids.saving_label.text = text
+
+    def _trim_progress(self, index, total, fraction):
+        percent = int(max(0.0, min(1.0, (index + fraction) / total)) * 100)
+        Clock.schedule_once(lambda dt: self._set_saving_text(f'Saving {percent}%'), 0)
 
     def stop_saving_indicator(self):
-        self.saving_animation.stop(self.ids.saving_label)
         self.ids.saving_label.opacity = 0
 
     def on_trim_finished(self, succeeded):
@@ -603,7 +614,10 @@ class image_view(Screen):
             elif keycode in [Keyboard.keycodes['right'], Keyboard.keycodes['numpad6']]:
                 self.change_image(-1)
             elif keycode in [Keyboard.keycodes['home']]:
-                self.change_image(1000000) # Big number will stop at the first image (highest index).
+                if self.current_video:
+                    self.videoPrevFrame()
+                else:
+                    self.change_image(1000000) # Big number will stop at the first image (highest index).
             elif keycode in [Keyboard.keycodes['end']]:
                 self.change_image(-1000000) # Big negative number will stop at the last image (0 index).
             elif keycode in [Keyboard.keycodes['delete'], Keyboard.keycodes['numpaddecimal']]:
@@ -616,8 +630,8 @@ class image_view(Screen):
             elif keycode in [Keyboard.keycodes['.'], Keyboard.keycodes['numpad3']]:
                 self.video_seek_by_seconds(10)
             elif keycode in [Keyboard.keycodes[';'], Keyboard.keycodes['numpad7']]:
-                self.video_seek_by_seconds(-1)
-            elif keycode in [Keyboard.keycodes['\''], Keyboard.keycodes['numpad9']]:
+                self.videoPrevFrame()
+            elif keycode in [Keyboard.keycodes['\''], Keyboard.keycodes['numpad9'], Keyboard.keycodes['pageup']]:
                 self.videoNextFrame()
             elif keycode in [Keyboard.keycodes['f']]:
                 self.video_extract_frame()

@@ -191,6 +191,9 @@ class MpvVideo(Widget):
     def frame_step(self):
         self._command_async('frame-step')
 
+    def frame_back_step(self):
+        self._command_async('frame-back-step')
+
     def _command_async(self, name, *args):
         self._submit(lambda: self._do_command(name, args))
 
