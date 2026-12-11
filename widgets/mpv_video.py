@@ -1,3 +1,5 @@
+import os
+import queue
 import threading
 import time
 
@@ -17,6 +19,12 @@ from utilities import libmpv_loader
 libmpv_loader.load_libmpv()
 
 import mpv  # pylint: disable=wrong-import-position,import-error
+
+# Hardware decoding (copy-back) re-initialises the decoder on every seek and
+# can intermittently wedge on some footage/drivers, which freezes the video
+# output. These clips are 1080p30, so software decoding is cheap and robust.
+# Override with FMB_HWDEC=auto-safe (or auto-copy) if you need 4K performance.
+_HWDEC = os.environ.get('FMB_HWDEC', 'no')
 
 _pending_terminations = []
 _termination_lock = threading.Lock()
@@ -78,6 +86,12 @@ class MpvVideo(Widget):
         self._position_pending = False
         self._pending_position = 0.0
         self._ended = False
+        self._frames_rendered = 0
+        self._last_frames = 0
+        self._last_frames_time = time.monotonic()
+        self._command_queue = queue.Queue()
+        self._command_thread = None
+        self._command_stop = False
 
         with self.canvas:
             Color(1, 1, 1, 1)
@@ -105,7 +119,7 @@ class MpvVideo(Widget):
             input_default_bindings=False,
             input_vo_keyboard=False,
             keep_open='yes',
-            hwdec='auto-safe',
+            hwdec=_HWDEC,
         )
 
         self._mpv.observe_property('time-pos', self._on_mpv_time_pos)
@@ -127,6 +141,19 @@ class MpvVideo(Widget):
         )
         self._render_ctx.update_cb = self._on_mpv_update
 
+        # All normal libmpv commands/property changes are issued from this
+        # worker thread. libmpv must not have normal API called from the render
+        # (main/GL) thread or the core can wedge; the main thread only calls the
+        # mpv_render_* functions.
+        self._command_thread = threading.Thread(target=self._command_loop,
+                                                name='MpvCommand', daemon=True)
+        self._command_thread.start()
+
+        # Watchdog: if frames stop arriving while playing (e.g. an update
+        # callback was missed, or the video output stalled), log it and try to
+        # kick the render loop so a transient stall can recover.
+        Clock.schedule_interval(self._render_watchdog, 1.0)
+
     # --------------------------------------------------------------- playback
 
     def load(self, path):
@@ -142,17 +169,16 @@ class MpvVideo(Widget):
         self.duration = 0
 
         try:
-            self._mpv.play(path)
+            # Asynchronous so the UI thread never blocks inside libmpv. A
+            # synchronous seek/load can deadlock with the OpenGL render API
+            # (the core waits for a frame the blocked UI thread must render).
+            self._command_async('loadfile', path, 'replace')
         except Exception:  # pylint: disable=broad-exception-caught
             Logger.exception('MpvVideo: error loading file')
 
     def unload(self):
         eventlog.event('mpv_unload')
-        if self._mpv is not None:
-            try:
-                self._mpv.command('stop')
-            except Exception:  # pylint: disable=broad-exception-caught
-                pass
+        self._command_async('stop')
         self.loaded = False
 
     def seek(self, fraction, precise=False):
@@ -160,22 +186,65 @@ class MpvVideo(Widget):
             return
 
         precision = 'exact' if precise else 'keyframes'
-        try:
-            self._mpv.command('seek', fraction * 100.0, 'absolute-percent', precision)
-        except Exception:  # pylint: disable=broad-exception-caught
-            Logger.exception('MpvVideo: seek failed')
+        self._command_async('seek', fraction * 100.0, 'absolute-percent', precision)
 
     def frame_step(self):
-        if self._mpv is not None:
+        self._command_async('frame-step')
+
+    def _command_async(self, name, *args):
+        self._submit(lambda: self._do_command(name, args))
+
+    def _do_command(self, name, args):
+        player = self._mpv
+        if player is None:
+            return
+        try:
+            player.command_async(name, *args, callback=self._on_command_done)
+        except Exception:  # pylint: disable=broad-exception-caught
+            Logger.exception(f'MpvVideo: failed to queue command {name}')
+
+    def _set_property(self, name, value):
+        def apply():
+            player = self._mpv
+            if player is None:
+                return
             try:
-                self._mpv.command('frame-step')
+                setattr(player, name, value)
             except Exception:  # pylint: disable=broad-exception-caught
-                Logger.exception('MpvVideo: frame-step failed')
+                Logger.exception(f'MpvVideo: failed to set {name}')
+
+        self._submit(apply)
+
+    def _submit(self, func):
+        if self._command_stop:
+            return
+        self._command_queue.put(func)
+
+    def _command_loop(self):
+        while True:
+            func = self._command_queue.get()
+            if func is None:
+                return
+            try:
+                func()
+            except Exception:  # pylint: disable=broad-exception-caught
+                Logger.exception('MpvVideo: command worker error')
+
+    def _on_command_done(self, error, result):
+        if error:
+            Logger.warning(f'MpvVideo: command error: {error}')
+            eventlog.event('mpv_command_error', error=str(error))
+        return result
 
     # ------------------------------------------------------------ mpv events
 
     def _on_file_loaded(self, _event):
-        eventlog.event('mpv_file_loaded')
+        hwdec = None
+        try:
+            hwdec = self._mpv.hwdec_current
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+        eventlog.event('mpv_file_loaded', hwdec=hwdec)
         Clock.schedule_once(self._apply_loaded, 0)
 
     def _apply_loaded(self, _dt):
@@ -241,32 +310,23 @@ class MpvVideo(Widget):
             return
 
         eventlog.event('mpv_state', value=value)
-        try:
-            if value == 'play':
-                if self._ended:
-                    self._ended = False
-                    self._mpv.command('seek', 0, 'absolute')
-                self._mpv.pause = False
-            elif value == 'pause':
-                self._mpv.pause = True
-            elif value == 'stop':
-                self._mpv.command('stop')
-        except Exception:  # pylint: disable=broad-exception-caught
-            Logger.exception('MpvVideo: state change failed')
+        if value == 'play':
+            if self._ended:
+                self._ended = False
+                self._command_async('seek', 0, 'absolute')
+            self._set_property('pause', False)
+        elif value == 'pause':
+            self._set_property('pause', True)
+        elif value == 'stop':
+            self._command_async('stop')
 
     def _on_volume(self, _instance, value):
         if self._initialised and self._mpv is not None:
-            try:
-                self._mpv.volume = max(0.0, min(100.0, value * 100.0))
-            except Exception:  # pylint: disable=broad-exception-caught
-                pass
+            self._set_property('volume', max(0.0, min(100.0, value * 100.0)))
 
     def _on_speed(self, _instance, value):
         if self._initialised and self._mpv is not None:
-            try:
-                self._mpv.speed = value
-            except Exception:  # pylint: disable=broad-exception-caught
-                pass
+            self._set_property('speed', value)
 
     # -------------------------------------------------------------- rendering
 
@@ -296,6 +356,30 @@ class MpvVideo(Widget):
         except Exception as error:  # pylint: disable=broad-exception-caught
             Logger.exception('MpvVideo: redraw failed')
             eventlog.event('mpv_redraw_error', error=repr(error))
+
+    def _render_watchdog(self, _dt):
+        if self._closed or self._render_ctx is None:
+            return
+
+        now = time.monotonic()
+        if self.state != 'play':
+            self._last_frames = self._frames_rendered
+            self._last_frames_time = now
+            return
+
+        if self._frames_rendered != self._last_frames:
+            self._last_frames = self._frames_rendered
+            self._last_frames_time = now
+            return
+
+        if now - self._last_frames_time >= 2.0:
+            eventlog.event('render_stalled', frames=self._frames_rendered,
+                           pos=round(self.position, 2))
+            self._last_frames_time = now
+            # Reset the coalescing flag (in case an update callback was lost)
+            # and pull a frame; this can recover a transient stall.
+            self._redraw_scheduled = False
+            self._redraw(0)
 
     def _ensure_fbo(self):
         width = int(round(self.width * Metrics.density))
@@ -341,6 +425,7 @@ class MpvVideo(Widget):
                                gl.GL_ONE, gl.GL_ONE)
         gl.glEnable(gl.GL_BLEND)
 
+        self._frames_rendered += 1
         self.canvas.ask_update()
 
     def _update_rectangle(self, _instance, _value):
@@ -360,6 +445,11 @@ class MpvVideo(Widget):
         self._closed = True
         eventlog.event('mpv_close_start')
 
+        try:
+            Clock.unschedule(self._render_watchdog)
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+
         if self._render_ctx is not None:
             try:
                 self._render_ctx.update_cb = None
@@ -370,6 +460,8 @@ class MpvVideo(Widget):
 
         player = self._mpv
         self._mpv = None
+        self._command_stop = True
+        self._command_queue.put(None)
         if player is not None:
             # terminate() blocks while the decoder/VO tear down and the event
             # thread is joined, which would stall the UI (and can look like a

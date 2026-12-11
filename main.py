@@ -2,7 +2,6 @@ import utilities.loghandler
 
 import os
 os.environ['KIVY_WINDOW'] = 'sdl2'
-
 import kivy
 kivy.require('2.0.0')
 
@@ -31,6 +30,8 @@ from kivy.logger import Logger, LOG_LEVELS
 from kivy.clock import Clock
 
 import sys
+import threading
+import time
 
 # Set in command line (and launch.json) with --log parameter
 for argument in sys.argv:
@@ -90,7 +91,12 @@ class fmb_app(App):
         window_chrome.set_title_bar_colour(0x252526, 0xFFFFFF)
 
     def heartbeat(self, _dt):
-        eventlog.heartbeat()
+        video = self.image_view.current_video if self.image_view else None
+        if video is not None:
+            eventlog.heartbeat(frames=video._frames_rendered, pos=round(video.position, 2),
+                               dur=round(video.duration, 2), state=video.state)
+        else:
+            eventlog.heartbeat()
 
     def on_stop(self):
         if self._stopped:
@@ -98,6 +104,17 @@ class fmb_app(App):
         self._stopped = True
 
         eventlog.event('app_stop')
+
+        # If tearing down libmpv wedges (e.g. a stalled video output), force the
+        # process to exit rather than leaving the window frozen. Settings have
+        # already been saved in window_request_close().
+        def force_exit():
+            time.sleep(6)
+            eventlog.event('force_exit')
+            os._exit(0)
+
+        threading.Thread(target=force_exit, name='ForceExit', daemon=True).start()
+
         self.closing = True
         self.image_view.close()
         wait_for_terminations()

@@ -17,7 +17,9 @@ _log_lock = threading.RLock()
 _log_file = None
 _start = time.monotonic()
 _last_heartbeat = time.monotonic()
+_last_dump = 0.0
 _watchdog_started = False
+_stopping = False
 
 
 def _path():
@@ -50,34 +52,44 @@ def event(name, **details):
     _write_bytes((' | '.join(parts) + '\n').encode('utf-8', 'replace'))
 
 
-def heartbeat():
+def heartbeat(**details):
     global _last_heartbeat
     _last_heartbeat = time.monotonic()
-    event('heartbeat', threads=threading.active_count())
+    details['threads'] = threading.active_count()
+    event('heartbeat', **details)
 
 
 def start_watchdog(stall_seconds=5.0, interval=1.0):
     """Start a daemon thread that reports when the main thread stops ticking."""
-    global _watchdog_started, _last_heartbeat
+    global _watchdog_started, _last_heartbeat, _stopping
     if _watchdog_started:
         return
     _watchdog_started = True
+    _stopping = False
     _last_heartbeat = time.monotonic()
 
     def run():
-        global _last_heartbeat
+        global _last_heartbeat, _last_dump
         while True:
             time.sleep(interval)
+            if _stopping:
+                return
             stalled = time.monotonic() - _last_heartbeat
-            if stalled > stall_seconds:
-                event('WATCHDOG_main_thread_stalled', seconds=round(stalled, 1))
-                try:
-                    with _log_lock:
-                        faulthandler.dump_traceback(file=_file(), all_threads=True)
-                except Exception:
-                    pass
-                # Don't spam: wait for another full interval of no heartbeat.
+            if stalled > 120:
+                # Almost certainly the machine slept/resumed, not a hang.
+                event('WATCHDOG_clock_jump', seconds=round(stalled, 1))
                 _last_heartbeat = time.monotonic()
+            elif stalled > stall_seconds:
+                event('WATCHDOG_main_thread_stalled', seconds=round(stalled, 1))
+                now = time.monotonic()
+                if now - _last_dump >= 30.0:
+                    _last_dump = now
+                    try:
+                        with _log_lock:
+                            faulthandler.dump_traceback(file=_file(), all_threads=True)
+                    except Exception:
+                        pass
+                _last_heartbeat = now
 
     threading.Thread(target=run, name='EventLogWatchdog', daemon=True).start()
 
@@ -108,7 +120,8 @@ def install_excepthooks():
 
 
 def shutdown():
-    global _log_file
+    global _log_file, _stopping
+    _stopping = True
     with _log_lock:
         if _log_file is not None:
             try:

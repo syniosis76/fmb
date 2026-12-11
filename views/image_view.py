@@ -235,7 +235,10 @@ class image_view(Screen):
             Window.show_cursor = True
 
             self.stop_current_video()
-            self.clear_image()
+            # Keep the video widget (and its render context) alive when leaving
+            # the view. Freeing the render context here can block for a long
+            # time, especially with high frame-rate footage; it is cheap to
+            # reuse the player next time and only free on app exit.
 
             self.manager.transition.direction = 'right'
             self.manager.current = 'thumbnail_view'
